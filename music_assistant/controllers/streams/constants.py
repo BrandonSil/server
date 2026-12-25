@@ -351,6 +351,10 @@ STREAM_SLOT_MATCH_TIMEOUT: Final[float] = 5.0
 # as unplayable, as nothing plays without a match.
 UNPLAYABLE_TRACK_MATCH_TIMEOUT: Final[float] = 10.0
 
+# Maximum time spent looking up which of a track's equally good copies are explicit
+# (prefer_explicit_copy), as the track waits for it to start.
+EXPLICIT_COPY_LOOKUP_TIMEOUT: Final[float] = 5.0
+
 # Seconds of audio a forward seek may lie beyond what the producer has made and still wait
 # on the same buffer (not for a realtime source). Beyond this, the stream is re-fetched at
 # the seek position.

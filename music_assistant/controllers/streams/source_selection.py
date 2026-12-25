@@ -33,12 +33,14 @@ from music_assistant.controllers.music.helpers import (
 from music_assistant.controllers.streams.constants import (
     CACHE_CATEGORY_NO_TRACK_MATCH,
     CACHE_PROVIDER,
+    EXPLICIT_COPY_LOOKUP_TIMEOUT,
     NO_TRACK_MATCH_EXPIRATION,
     STREAM_SLOT_MATCH_TIMEOUT,
 )
 from music_assistant.controllers.streams.stream_sources import (
     QualityTier,
     SourceCandidate,
+    StreamSourceMode,
     quality_tier,
     rank_provider_mappings,
     rank_stream_sources,
@@ -263,6 +265,95 @@ class SourceSelection:
                 ),
             )
         return [(candidate.mapping, candidate.provider) for candidate in ranked]
+
+    async def prefer_explicit_copy(
+        self,
+        candidates: list[tuple[ProviderMapping, Provider]],
+        media_item: MediaItemType,
+        policy: StreamSourcePolicy,
+        pinned: tuple[str, str] | None = None,
+    ) -> list[tuple[ProviderMapping, Provider]]:
+        """
+        Return the candidates with explicit copies ahead of an equally good clean first one.
+
+        A library track may carry both the clean and the explicit release of a song on one
+        account. Those are of the same quality, so the ranking would leave it to their item ids
+        which one plays. Only copies on the instance and of the quality of the first one take
+        its place, whether they are in that account's library or not. A first copy the item is
+        pinned to stays first. When the ratings can not be looked up, the order is kept.
+
+        :param candidates: The mapping candidates, in the order to try them.
+        :param media_item: The media item the candidates belong to.
+        :param policy: The source selection settings the candidates were ranked under.
+        :param pinned: The (provider instance, item id) the item is to be played from, if any.
+        """
+        if not candidates or not isinstance(media_item, Track):
+            return candidates
+        first, provider = candidates[0]
+        if not isinstance(provider, MusicProvider) or not provider.is_streaming_provider:
+            return candidates
+        if (
+            policy.mode != StreamSourceMode.BEST_QUALITY_PER_TRACK
+            and (provider.instance_id, first.item_id) == pinned
+        ):
+            return candidates
+        # the score of the format alone: the mapping's own score favours in-library copies
+        tied = [
+            mapping
+            for mapping, candidate_provider in candidates[1:]
+            if candidate_provider.instance_id == provider.instance_id
+            and quality_tier(mapping.audio_format) == quality_tier(first.audio_format)
+            and mapping.audio_format.quality == first.audio_format.quality
+        ]
+        if not tied:
+            return candidates
+        try:
+            async with asyncio.timeout(EXPLICIT_COPY_LOOKUP_TIMEOUT):
+                if await self._is_explicit(provider, first) is not False:
+                    return candidates
+                ratings = await asyncio.gather(
+                    *(self._is_explicit(provider, mapping) for mapping in tied)
+                )
+        except TimeoutError:
+            self.logger.debug("Looking up the explicit copy of %s took too long", media_item.name)
+            return candidates
+        explicit_ids = {
+            mapping.item_id for mapping, rating in zip(tied, ratings, strict=True) if rating
+        }
+        if not explicit_ids:
+            return candidates
+
+        def is_preferred(candidate: tuple[ProviderMapping, Provider]) -> bool:
+            mapping, candidate_provider = candidate
+            return (
+                candidate_provider.instance_id == provider.instance_id
+                and mapping.item_id in explicit_ids
+            )
+
+        # the sort is stable, so the copies keep their order among themselves
+        ordered = sorted(candidates, key=lambda candidate: not is_preferred(candidate))
+        self.logger.info(
+            "Playing the explicit copy %s of %s instead of the clean copy %s",
+            ordered[0][0].item_id,
+            media_item.name,
+            first.item_id,
+        )
+        return ordered
+
+    async def _is_explicit(self, provider: MusicProvider, mapping: ProviderMapping) -> bool | None:
+        """
+        Return whether a provider rates a copy of a track as explicit, None when unknown.
+
+        :param provider: The provider instance to look the copy up on.
+        :param mapping: The copy to look up.
+        """
+        try:
+            with request_priority(RequestPriority.HIGH):
+                track = await provider.get_track(mapping.item_id)
+        except Exception as err:  # noqa: BLE001 - a preference must never keep a track from playing
+            self.logger.debug("Could not look up the rating of %s: %s", mapping.item_id, err)
+            return None
+        return track.metadata.explicit
 
     def may_serve_playback(self, instance_id: str, allowed: list[str] | None) -> bool:
         """
