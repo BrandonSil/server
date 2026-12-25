@@ -5039,6 +5039,9 @@ class StreamsAudio:
                 )
             ):
                 candidates = streamdetail_candidates(allowed, sources.stand_ins)
+            candidates = await self._source_selection.prefer_explicit_copy(
+                candidates, media_item, policy, pinned
+            )
             streamdetails = await self._source_selection.request_streamdetails(
                 candidates, media_item
             )
